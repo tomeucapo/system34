@@ -266,6 +266,7 @@ impl TerminalGui {
         let running_cp = matches!(self.machine.ipl_state(), system34::system34::ipl::IplState::CsiplBootstrapLoaded { .. });
         for _ in 0..self.steps_per_frame {
             if running_cp {
+                self.machine.cp_mut().ce_data_switches = self.data_switches;
                 match self.machine.step_control_processor() {
                     Ok(outcome) => {
                         if outcome.word == 0xBEA3 {
@@ -1127,6 +1128,7 @@ impl TerminalGui {
                     match self.machine.load_csipl_bootstrap_from_diskette() {
                         Ok(state) => {
                             self.panel_running = false;
+                            self.machine.cp_mut().ce_data_switches = self.data_switches;
                             // Start CP microcode after CSIPL bootstrap load.
                             match self.machine.run_control_processor(2_000_000) {
                                 Ok(steps) => {

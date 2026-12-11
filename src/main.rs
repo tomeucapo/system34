@@ -101,6 +101,19 @@ fn run_csipl(machine: &mut System34, path: OsString, max_steps: usize, trace: bo
     machine.mount_diskette_imd_file(&path)?;
     let state = machine.load_csipl_bootstrap_from_diskette()?;
     println!("CSIPL: {state:?}");
+    if let Ok(patches) = std::env::var("SYSTEM34_PATCH_CS") {
+        for entry in patches.split(',') {
+            if let Some((addr, value)) = entry.split_once(':') {
+                if let (Ok(addr), Ok(value)) = (
+                    u16::from_str_radix(addr.trim(), 16),
+                    u16::from_str_radix(value.trim(), 16),
+                ) {
+                    machine.cp_mut().control_storage[addr as usize] = value;
+                    println!("patched CS{addr:04X} = {value:04X}");
+                }
+            }
+        }
+    }
     let mut steps = 0usize;
     let mut last_halt: Option<u16> = None;
     let mut halt_repeats = 0usize;
@@ -109,6 +122,14 @@ fn run_csipl(machine: &mut System34, path: OsString, max_steps: usize, trace: bo
     let mut recent = [0u16; 8];
     let mut recent_i = 0usize;
     let mut hist: Vec<String> = Vec::with_capacity(120);
+    if let Ok(v) = std::env::var("SYSTEM34_CE_SWITCHES") {
+        let hex = v.trim().strip_prefix("0x").unwrap_or(v.trim());
+        if let Ok(sw) = u16::from_str_radix(hex, 16) {
+            machine.cp_mut().ce_data_switches = sw;
+            println!("CE data switches = {sw:04X}");
+        }
+    }
+    let trace_events = std::env::var_os("SYSTEM34_TRACE_EVENTS").is_some();
     let trace_limit: usize = std::env::var("SYSTEM34_TRACE_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(5000);
     let inject_at: Option<usize> = std::env::var("SYSTEM34_INJECT_AT_STEPS").ok().and_then(|v| v.parse().ok());
     let inject_key = std::env::var("SYSTEM34_INJECT_KEY").unwrap_or_default();
@@ -131,6 +152,13 @@ fn run_csipl(machine: &mut System34, path: OsString, max_steps: usize, trace: bo
             };
             let _ = machine.receive_operator_keys(&[key]);
             println!("injected {inject_key} at step {steps}");
+        }
+        if trace_events && matches!(machine.cp().microaddress(), 0x0500 | 0x0530 | 0x3F00) {
+            println!("EVENT step={} entry={:04X} R0={:04X} R1={:04X} R2={:04X} R3={:04X} R4={:04X} R5={:04X} R6={:04X} R7={:04X} R9={:04X} active={:02X} sw={:04X}",
+                steps, machine.cp().microaddress(),
+                machine.cp().lsr[0], machine.cp().lsr[1], machine.cp().lsr[2], machine.cp().lsr[3],
+                machine.cp().lsr[4], machine.cp().lsr[5], machine.cp().lsr[6], machine.cp().lsr[7],
+                machine.cp().lsr[9], machine.cp().active_mar_lsr, machine.cp().ce_data_switches);
         }
         match machine.step_control_processor() {
             Ok(outcome) => {

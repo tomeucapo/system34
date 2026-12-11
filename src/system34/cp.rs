@@ -51,6 +51,9 @@ pub struct ControlProcessor {
     pending_interrupts: u8,
     pub active_mar_lsr: usize,
     pub panel_status_b4: u8,
+    /// CE panel data switches, sensed by MPS B96R (high byte) / B56R (low
+    /// byte); DIAGB1 dispatch compares the low byte against a test number.
+    pub ce_data_switches: u16,
     pub cp_check_reg: u8,
     pub io_check_reg: u8,
     pub diag_parity_mode: bool,
@@ -114,6 +117,7 @@ impl Default for ControlProcessor {
             pending_interrupts: 0,
             active_mar_lsr: MAIN_LEVEL_MAR_LSR,
             panel_status_b4: 0,
+            ce_data_switches: 0,
             cp_check_reg: 0,
             io_check_reg: 0,
             diag_parity_mode: false,
@@ -594,10 +598,19 @@ impl ControlProcessor {
             let la = ((word >> 8) & 0x0f) as usize;
             let lb = (word & 0x003f) as usize;
             if la < 64 && lb < 64 {
+                let dest = if (word & 0x0040) == 0 { lb } else { la };
                 if (word & 0x0040) == 0 {
                     self.lsr[lb] = self.lsr[la];
                 } else {
                     self.lsr[la] = self.lsr[lb];
+                }
+                // Loading the main-level MAR (LSR8) from an interrupt level
+                // is the handler return path used by the DIAGB1 0500 setup
+                // (052F/0546 E188): execution resumes on the main level at
+                // the address just loaded, instead of falling through to
+                // the next instruction of the interrupting level.
+                if dest == MAIN_LEVEL_MAR_LSR {
+                    self.active_mar_lsr = MAIN_LEVEL_MAR_LSR;
                 }
             }
         }
@@ -748,11 +761,20 @@ impl ControlProcessor {
                 self.pcr = (self.pcr & !Self::PCR_CARRY) | Self::PCR_EQUAL;
             }
             _ if word == 0xBFA2 => { self.cp_check_reg = 0; self.active_mar_lsr = MAIN_LEVEL_MAR_LSR; }
-            _ if word == 0xBFAA => { self.timer_val = 0xffff; self.timer_steps = 0; }
+            _ if word == 0xBFAA => {
+                // Reset fixed-interval timer interrupt latch (level 2).
+                self.pending_interrupts &= !(1 << 2);
+                self.timer_val = 0xffff;
+                self.timer_steps = 0;
+            }
             _ if word == 0xBFA8 => { self.timer_running = true; }
             _ if word == 0xBFAB => {
                 self.timer_running = false;
                 self.timer_val = if self.timer_steps > 10000 { 0x77f7 } else { 0x7dff };
+                if self.timer_steps > 10000 {
+                    // Fixed-interval timer expiry requests interrupt level 2.
+                    self.request_interrupt(2);
+                }
             }
             _ if word == 0xBEA3 => { /* HALT/checkpoint marker; handled by runner */ }
             _ => {
@@ -767,6 +789,8 @@ impl ControlProcessor {
                         0xA => self.cp_check_reg,
                         0x6 => (self.timer_val & 0xff) as u8,
                         0x7 => ((self.timer_val >> 8) & 0xff) as u8,
+                        0x9 => (self.ce_data_switches >> 8) as u8,
+                        0x5 => (self.ce_data_switches & 0xff) as u8,
                         _ => 0,
                     };
                     self.set_register_byte(r2, h2, v);
@@ -970,6 +994,46 @@ mod tests {
         let outcome = cp.step_microinstruction_with_io(&mut io).unwrap();
         assert_eq!(outcome.branch_taken, Some(false));
         assert_eq!(cp.lsr[MAIN_LEVEL_MAR_LSR], 2);
+    }
+
+    #[test]
+    fn loading_main_mar_from_an_interrupt_level_returns_to_main() {
+        let mut cp = ControlProcessor::default();
+        cp.active_mar_lsr = 0x2C; // level 4 MAR
+        cp.lsr[0x2C] = 0x052F;
+        cp.lsr[1] = 0x3F00; // main R1 (absolute E-move source)
+        cp.control_storage[0x052F] = 0xE188; // LSR8 = LSR1 (main MAR = R1)
+        cp.step_microinstruction().unwrap();
+        assert_eq!(cp.active_mar_lsr, MAIN_LEVEL_MAR_LSR);
+        assert_eq!(cp.lsr[MAIN_LEVEL_MAR_LSR], 0x3F00);
+    }
+
+    #[test]
+    fn timer_stop_after_long_run_requests_level2_and_reset_clears_it() {
+        let mut cp = ControlProcessor::default();
+        cp.control_storage[0] = 0xBFAB; // stop fixed interval timer
+        cp.control_storage[1] = 0xBFAA; // reset fixed interval timer interrupt
+        cp.timer_running = true;
+        cp.timer_steps = 10001;
+        cp.step_microinstruction().unwrap();
+        assert!(!cp.timer_running);
+        assert_eq!(cp.timer_val, 0x77f7);
+        assert_eq!(cp.pending_interrupt(), Some(2));
+        cp.step_microinstruction().unwrap();
+        assert_eq!(cp.pending_interrupt(), None);
+        assert_eq!(cp.timer_val, 0xffff);
+        assert_eq!(cp.timer_steps, 0);
+    }
+
+    #[test]
+    fn mps_senses_ce_data_switches_into_the_register_pair() {
+        let mut cp = ControlProcessor::default();
+        cp.ce_data_switches = 0x0026;
+        cp.control_storage[0] = 0xB96C; // MPS switches 1-2 -> R4H
+        cp.control_storage[1] = 0xB564; // MPS switches 3-4 -> R4L
+        cp.step_microinstruction().unwrap();
+        cp.step_microinstruction().unwrap();
+        assert_eq!(cp.lsr[4], 0x0026);
     }
 
     #[test]
