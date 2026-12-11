@@ -37,6 +37,10 @@ pub struct VirtualTwinaxBus {
     polls: u64,
     host_bytes_sent: u64,
     keyboard_events_received: u64,
+    /// Device address currently selected on the bus (e.g. 0xC0 operator console).
+    addressed_station: Option<u8>,
+    message_light: bool,
+    last_station_bytes: u64,
 }
 
 impl Default for VirtualTwinaxBus {
@@ -50,6 +54,9 @@ impl Default for VirtualTwinaxBus {
             polls: 0,
             host_bytes_sent: 0,
             keyboard_events_received: 0,
+            addressed_station: None,
+            message_light: false,
+            last_station_bytes: 0,
         }
     }
 }
@@ -91,6 +98,7 @@ impl VirtualTwinaxBus {
         self.online = online;
         if !online {
             self.selected = false;
+            self.addressed_station = None;
             self.activity = TwinaxActivity::Idle;
         }
     }
@@ -152,6 +160,35 @@ impl VirtualTwinaxBus {
     pub fn reset_check(&mut self) {
         self.check = false;
         self.finish_exchange();
+    }
+
+    /// Selects a station by device address (DA), as the CP does via LSR0.
+    pub fn select_station(&mut self, da: u8) -> bool {
+        if !self.online || self.check { return false; }
+        self.addressed_station = Some(da);
+        self.selected = true;
+        true
+    }
+    pub fn addressed_station(&self) -> Option<u8> { self.addressed_station }
+    pub fn station_selected(&self, da: u8) -> bool { self.addressed_station == Some(da) }
+    pub fn set_message_light(&mut self, on: bool) { self.message_light = on; }
+    pub fn message_light(&self) -> bool { self.message_light }
+    pub fn last_station_bytes(&self) -> u64 { self.last_station_bytes }
+    /// Sends one byte to a specific station address; counts host bytes.
+    pub fn send_byte_to_station(&mut self, da: u8, byte: u8) -> bool {
+        if !self.online || self.check { return false; }
+        self.addressed_station = Some(da);
+        self.selected = true;
+        self.activity = TwinaxActivity::HostToStation;
+        self.host_bytes_sent += 1;
+        self.last_station_bytes += 1;
+        let _ = byte;
+        true
+    }
+    /// Sends a 5250 stream to a station, selecting it first.
+    pub fn send_stream_to_station(&mut self, da: u8, bytes: &[u8]) -> bool {
+        if !self.select_station(da) { return false; }
+        self.send_to_station(bytes)
     }
 
     /// Ends a simulated poll or data exchange, returning the line to idle.
@@ -220,4 +257,20 @@ mod tests {
         assert!(!bus.indicators().attention);
         assert_eq!(bus.activity(), TwinaxActivity::Idle);
     }
+    #[test]
+    fn station_selection_and_message_light() {
+        let mut bus = VirtualTwinaxBus::default();
+        assert!(bus.select_station(0xC0));
+        assert!(bus.station_selected(0xC0));
+        assert!(!bus.station_selected(0xC1));
+        assert!(bus.send_byte_to_station(0xC0, 0x01));
+        assert_eq!(bus.host_bytes_sent(), 1);
+        assert_eq!(bus.last_station_bytes(), 1);
+        bus.set_message_light(true);
+        assert!(bus.message_light());
+        bus.set_online(false);
+        assert!(!bus.send_byte_to_station(0xC0, 0x01));
+        assert_eq!(bus.addressed_station(), None);
+    }
+
 }

@@ -5,11 +5,15 @@ use super::cp::ControlProcessor;
 use super::disk::FixedDiskError;
 use super::diskette::DisketteError;
 use super::memory::{Memory, MemoryError};
+use super::terminal::OperatorConsole;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChannelTarget {
     MainStorage { byte_address: usize },
     ControlStorage { byte_address: usize },
+    /// Byte destined for the workstation adapter display buffer
+    /// (base-cycle-steal transfer, one byte per cycle).
+    DisplayBuffer { byte_address: usize },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +118,15 @@ impl IoChannel {
         memory: &mut Memory,
         cp: &mut ControlProcessor,
     ) -> Result<CycleStealProgress, ChannelError> {
+        self.cycle_steal_with_console(memory, cp, None)
+    }
+
+    pub fn cycle_steal_with_console(
+        &mut self,
+        memory: &mut Memory,
+        cp: &mut ControlProcessor,
+        mut console: Option<&mut OperatorConsole>,
+    ) -> Result<CycleStealProgress, ChannelError> {
         let transfer = self
             .pending
             .as_mut()
@@ -126,11 +139,19 @@ impl IoChannel {
                 ChannelTarget::ControlStorage { byte_address } => {
                     byte_address + transfer.transferred
                 }
+                ChannelTarget::DisplayBuffer { byte_address } => {
+                    byte_address + transfer.transferred
+                }
             };
             match transfer.target {
                 ChannelTarget::MainStorage { .. } => memory.write(address, byte)?,
                 ChannelTarget::ControlStorage { .. } => {
                     write_control_storage_byte(cp, address, byte)?
+                }
+                ChannelTarget::DisplayBuffer { .. } => {
+                    if let Some(console) = console.as_deref_mut() {
+                        console.write_buffer_byte_at(address, byte);
+                    }
                 }
             }
             transfer.transferred += 1;

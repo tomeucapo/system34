@@ -263,22 +263,53 @@ impl TerminalGui {
             return;
         }
 
+        let running_cp = matches!(self.machine.ipl_state(), system34::system34::ipl::IplState::CsiplBootstrapLoaded { .. });
         for _ in 0..self.steps_per_frame {
-            match self.machine.step() {
-                Ok(StepOutcome::Executed { .. }) => {}
-                Ok(outcome) => {
-                    self.panel_running = false;
-                    self.message = format!("Processor stopped: {outcome:?}");
-                    break;
+            if running_cp {
+                match self.machine.step_control_processor() {
+                    Ok(outcome) => {
+                        if outcome.word == 0xBEA3 {
+                            // Treat single HALTs as checkpoints; stop only on obvious halt loops.
+                            static mut LAST: Option<u16> = None;
+                            static mut COUNT: usize = 0;
+                            unsafe {
+                                if LAST == Some(outcome.address) { COUNT += 1; } else { LAST = Some(outcome.address); COUNT = 1; }
+                                if COUNT >= 8 {
+                                    self.panel_running = false;
+                                    self.message = format!("CP halted at {:04X}", outcome.address);
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    Err(error) => {
+                        self.panel_running = false;
+                        self.processor_check = true;
+                        self.message = format!("Control processor check: {error}");
+                        break;
+                    }
                 }
-                Err(error) => {
-                    self.panel_running = false;
-                    self.processor_check = true;
-                    self.message = format!("Processor check: {error}");
-                    break;
+            } else {
+                match self.machine.step() {
+                    Ok(StepOutcome::Executed { .. }) => {}
+                    Ok(outcome) => {
+                        self.panel_running = false;
+                        self.message = format!("Processor stopped: {outcome:?}");
+                        break;
+                    }
+                    Err(error) => {
+                        self.panel_running = false;
+                        self.processor_check = true;
+                        self.message = format!("Processor check: {error}");
+                        break;
+                    }
                 }
             }
         }
+
+        // Update CE byte display during run so BYTE 0/1 LEDs reflect CP MAR.
+        self.display_word = self.machine.cp().microaddress();
 
         if self.panel_running {
             context.request_repaint_after(Duration::from_millis(16));
@@ -1096,7 +1127,17 @@ impl TerminalGui {
                     match self.machine.load_csipl_bootstrap_from_diskette() {
                         Ok(state) => {
                             self.panel_running = false;
-                            self.message = format!("LOAD completed: {state:?}");
+                            // Start CP microcode after CSIPL bootstrap load.
+                            match self.machine.run_control_processor(2_000_000) {
+                                Ok(steps) => {
+                                    self.message = format!("LOAD completed: {state:?}; CP ran {steps} steps");
+                                }
+                                Err(error) => {
+                                    self.processor_check = true;
+                                    self.message = format!("LOAD completed: {state:?}; CP stopped: {error}");
+                                }
+                            }
+                            self.refresh_screen();
                         }
                         Err(error) => self.message = format!("LOAD failed: {error}"),
                     }
@@ -1807,6 +1848,34 @@ impl eframe::App for TerminalGui {
                                     }
                                     if ui.button("ATTN").clicked() {
                                         self.send_station_key(TerminalKey::Attention, &context);
+                                    }
+                                    if ui.button("CLEAR").clicked() {
+                                        self.send_station_key(TerminalKey::Clear, &context);
+                                    }
+                                    if ui.button("SYSREQ").clicked() {
+                                        self.send_station_key(TerminalKey::SystemRequest, &context);
+                                    }
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("PF");
+                                    for n in 1..=12u8 {
+                                        if ui.button(format!("PF{n}")).clicked() {
+                                            self.send_station_key(TerminalKey::Function(n), &context);
+                                        }
+                                    }
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("PF");
+                                    for n in 13..=24u8 {
+                                        if ui.button(format!("PF{n}")).clicked() {
+                                            self.send_station_key(TerminalKey::Function(n), &context);
+                                        }
+                                    }
+                                    ui.separator();
+                                    for n in 1..=3u8 {
+                                        if ui.button(format!("PA{n}")).clicked() {
+                                            self.send_station_key(TerminalKey::ProgramAttention(n), &context);
+                                        }
                                     }
                                 });
 
