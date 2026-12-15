@@ -9,7 +9,8 @@ use system34::{
 };
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let memory = Memory::new(48);
+    let mem_kib: usize = std::env::var("SYSTEM34_MEM_KIB").ok().and_then(|v| v.parse().ok()).unwrap_or(48);
+    let memory = Memory::new(mem_kib);
     let mut machine = System34::new(memory);
 
     let mut arguments = std::env::args_os().skip(1);
@@ -162,12 +163,19 @@ fn run_csipl(machine: &mut System34, path: OsString, max_steps: usize, trace: bo
         }
         match machine.step_control_processor() {
             Ok(outcome) => {
-                let line = format!("{:06} {:04X}: {:04X}  MAR={:04X} PCR={:04X} R0={:04X} R1={:04X} R2={:04X} R3={:04X} R4={:04X} R5={:04X} R6={:04X} R7={:04X} R9={:04X} LSR8={:04X} W18={:04X}",
+                let line = format!("{:06} {:04X}: {:04X}  MAR={:04X} PCR={:04X} R0={:04X} R1={:04X} R2={:04X} R3={:04X} R4={:04X} R5={:04X} R6={:04X} R7={:04X} R9={:04X} LSR8={:04X} W18={:04X} act={:02X}",
                     steps, outcome.address, outcome.word, machine.cp().microaddress(), machine.cp().pcr,
-                    machine.cp().lsr[0], machine.cp().lsr[1], machine.cp().lsr[2], machine.cp().lsr[3], machine.cp().lsr[4], machine.cp().lsr[5], machine.cp().lsr[6], machine.cp().lsr[7], machine.cp().lsr[9], machine.cp().lsr[8], machine.cp().lsr[18]);
+                    machine.cp().lsr[0], machine.cp().lsr[1], machine.cp().lsr[2], machine.cp().lsr[3], machine.cp().lsr[4], machine.cp().lsr[5], machine.cp().lsr[6], machine.cp().lsr[7], machine.cp().lsr[9], machine.cp().lsr[8], machine.cp().lsr[18], machine.cp().active_mar_lsr);
                 if trace && steps < trace_limit { println!("{}", line); }
                 if hist.len() == 120 { hist.remove(0); }
                 hist.push(line);
+                if let Ok(bp) = std::env::var("SYSTEM34_BREAK_MAR") {
+                    if u16::from_str_radix(bp.trim(), 16).map_or(false, |a| a == outcome.address) {
+                        println!("BREAK at {:04X} after {} steps; History:", outcome.address, steps);
+                        for h in &hist { println!("  {}", h); }
+                        break;
+                    }
+                }
                 if !trace && (steps % 200000 == 0) {
                     println!("sample step={} addr={:04X} w={:04X} MAR={:04X} PCR={:04X} R0={:04X} R1={:04X} R2={:04X} R3={:04X} R4={:04X} R7={:04X} R9={:04X} active={:02X}",
                         steps, outcome.address, outcome.word, machine.cp().microaddress(), machine.cp().pcr,
@@ -175,11 +183,8 @@ fn run_csipl(machine: &mut System34, path: OsString, max_steps: usize, trace: bo
                 }
                 steps += 1;
                 recent[recent_i % 8] = outcome.address; recent_i += 1;
-                let in_small_loop = recent.windows(2).all(|_| true) && steps > 1000 && {
-                    let mut uniq = recent.to_vec(); uniq.sort(); uniq.dedup(); uniq.len() <= 3
-                };
                 if outcome.address == last_mar { same_mar_runs += 1; } else { same_mar_runs = 0; last_mar = outcome.address; }
-                if same_mar_runs > 200000 || (in_small_loop && steps % 200000 == 0 && steps > 200000) || outcome.address == 0x3000 {
+                if same_mar_runs > 200000 {
                     println!("CP tight loop at {:04X} after {} steps (word {:04X})", outcome.address, steps, outcome.word);
                     println!("History:");
                     for h in &hist { println!("  {}", h); }
@@ -191,7 +196,18 @@ fn run_csipl(machine: &mut System34, path: OsString, max_steps: usize, trace: bo
                         machine.cp().lsr[0], machine.cp().lsr[1], machine.cp().lsr[2], machine.cp().lsr[3], machine.cp().lsr[4], machine.cp().lsr[5], machine.cp().lsr[6], machine.cp().lsr[7], machine.cp().lsr[9], machine.cp().pcr, machine.cp().lsr[8], machine.cp().lsr[0xB], machine.cp().cp_check_reg, machine.cp().io_check_reg);
                     break;
                 }
+                if outcome.word == 0 && outcome.address >= 0x1000 {
+                    println!("CP executed zero word at {:04X} after {} steps", outcome.address, steps);
+                    break;
+                }
                 if outcome.word == 0xBEA3 {
+                    // BEA3 followed by 0000 is end-of-code padding (loader
+                    // read-byte timeout): stop here instead of falling
+                    // through into BRA 3000 over zeroed storage.
+                    if machine.cp().control_storage[(outcome.address.wrapping_add(1) & 0x3FFF) as usize] == 0 {
+                        println!("CP halt checkpoint at {:04X} after {} steps", outcome.address, steps);
+                        break;
+                    }
                     if trace { println!("  HALT checkpoint at {:04X}", outcome.address); }
                     if last_halt == Some(outcome.address) { halt_repeats += 1; } else { last_halt = Some(outcome.address); halt_repeats = 1; }
                     // BEA3 is a diagnostic checkpoint halt: step over it
@@ -220,6 +236,16 @@ fn run_csipl(machine: &mut System34, path: OsString, max_steps: usize, trace: bo
         machine.virtual_twinax_bus().keyboard_events_received(),
         machine.operator_console().pending_keys(),
         machine.operator_console().pending_aid());
+    if let Ok(range) = std::env::var("SYSTEM34_DUMP_CS") {
+        if let Some((lo, hi)) = range.split_once(':') {
+            if let (Ok(lo), Ok(hi)) = (u16::from_str_radix(lo.trim(), 16), u16::from_str_radix(hi.trim(), 16)) {
+                for a in (lo..hi).step_by(8) {
+                    let words: Vec<String> = (0..8).filter(|i| a + i < hi).map(|i| format!("{:04X}", machine.cp().control_storage[(a + i) as usize])).collect();
+                    println!("CS{a:04X}: {}", words.join(" "));
+                }
+            }
+        }
+    }
     println!("Console:");
     for row in machine.operator_console().screen() {
         let line: String = row.iter().collect();

@@ -437,6 +437,14 @@ impl OperatorConsole {
         self.keyboard.pop_front()
     }
 
+    /// Returns the next queued key without consuming it. The 5251 AID
+    /// sense (fn0) is non-destructive: DIAGB4's wait loop senses the AID
+    /// twice (017A: != 00, then 0186: == Enter F1) before the read
+    /// response at 02C6 consumes it.
+    pub fn peek_key(&self) -> Option<TerminalKey> {
+        self.keyboard.front().copied()
+    }
+
     pub fn pending_keys(&self) -> usize {
         self.keyboard.len()
     }
@@ -607,6 +615,10 @@ impl OperatorConsole {
         self.inbound.push_back(cr);
         self.inbound.push_back(cc);
         self.inbound.push_back(self.pending_aid);
+        // The read response consumes the pending AID/key (fn0 sense is
+        // non-destructive peek; see peek_key).
+        self.pending_aid = 0;
+        self.keyboard.pop_front();
         let total = self.total_cells();
         let fields = self.fields.clone();
         for f in &fields {

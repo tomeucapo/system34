@@ -156,18 +156,20 @@ struct TerminalGui {
 }
 
 impl TerminalGui {
-    fn new(context: &eframe::CreationContext<'_>) -> Self {
+    fn new(context: &eframe::CreationContext<'_>, diskette_path: String) -> Self {
         context.egui_ctx.set_zoom_factor(INITIAL_UI_ZOOM);
         let mut machine = System34::new(Memory::new(48));
-        machine.operator_console_mut().write_text(
-            "IBM SYSTEM/34    5251 DISPLAY STATION\nMODEL 11 - 24 X 80\n\nVIRTUAL TWINAX CONSOLE READY\n\nUse the host controls below to write to the display.\nSend keyboard events back to the host with the station controls.",
-        );
         let screen_font = ScreenFont::new();
         let screen_texture = context.egui_ctx.load_texture(
             "5251-screen",
             screen_image(machine.operator_console(), &screen_font),
             egui::TextureOptions::NEAREST,
         );
+        let initial_message = if diskette_path.is_empty() {
+            "Virtual workstation bus initialized".to_owned()
+        } else {
+            format!("Diskette ready: {diskette_path} — press LOAD")
+        };
 
         Self {
             machine,
@@ -176,7 +178,7 @@ impl TerminalGui {
             host_message: String::new(),
             keyboard_text: String::new(),
             last_key: "(none)".to_owned(),
-            message: "Virtual workstation bus initialized".to_owned(),
+            message: initial_message,
             activity_until: None,
             control_panel_open: true,
             panel_power: true,
@@ -196,7 +198,7 @@ impl TerminalGui {
             control_storage_selected: true,
             selected_lsr: MAIN_LEVEL_MAR_LSR,
             steps_per_frame: 32,
-            diskette_path: String::new(),
+            diskette_path,
         }
     }
 
@@ -269,7 +271,23 @@ impl TerminalGui {
                 self.machine.cp_mut().ce_data_switches = self.data_switches;
                 match self.machine.step_control_processor() {
                     Ok(outcome) => {
+                        if outcome.word == 0 && outcome.address >= 0x1000 {
+                            self.panel_running = false;
+                            self.processor_check = true;
+                            self.message = format!("CP executed zero word at {:04X}", outcome.address);
+                            break;
+                        }
                         if outcome.word == 0xBEA3 {
+                            // BEA3 followed by a zero word is end-of-code
+                            // padding (loader timeout at 3F79): halt here
+                            // instead of falling through into BRA 3000.
+                            let next = self.machine.cp().control_storage[(outcome.address.wrapping_add(1) & 0x3FFF) as usize];
+                            if next == 0 {
+                                self.panel_running = false;
+                                self.processor_check = true;
+                                self.message = format!("CP halt checkpoint at {:04X}", outcome.address);
+                                break;
+                            }
                             // Treat single HALTs as checkpoints; stop only on obvious halt loops.
                             static mut LAST: Option<u16> = None;
                             static mut COUNT: usize = 0;
@@ -326,7 +344,7 @@ impl TerminalGui {
         match self.panel_mode {
             PanelMode::ProcessorRun => {
                 self.panel_running = true;
-                self.message = "Processor run started".to_owned();
+                self.message = "CE START: processor run started".to_owned();
             }
             PanelMode::SystemInstructionStep => match self.machine.step() {
                 Ok(outcome) => {
@@ -1098,16 +1116,7 @@ impl TerminalGui {
                 self.select_mode(PanelMode::DisplayChecks);
                 self.ce_start();
             }
-            Some(PanelAction::Start) => {
-                if self.panel_power && self.panel_mode == PanelMode::ProcessorRun {
-                    self.panel_running = true;
-                    self.message = "START pressed".to_owned();
-                } else if !self.panel_power {
-                    self.message = "START ignored: system power is off".to_owned();
-                } else {
-                    self.message = "Select PROC RUN to start continuous execution".to_owned();
-                }
-            }
+            Some(PanelAction::Start) => self.ce_start(),
             Some(PanelAction::Stop) => {
                 self.panel_running = false;
                 self.message = "STOP pressed; MSP execution halted".to_owned();
@@ -1121,16 +1130,27 @@ impl TerminalGui {
                 self.message = "System reset; MSP entry address 00000".to_owned();
             }
             Some(PanelAction::Load) => {
+                // Mount first so a path passed as CLI argument (or typed
+                // in) only needs the LOAD button.
+                let mount_error = if self.csipl_diskette && !self.diskette_path.is_empty() {
+                    self.machine
+                        .mount_diskette_imd_file(&self.diskette_path)
+                        .err()
+                } else {
+                    None
+                };
                 if !self.csipl_diskette {
                     self.message =
                         "CSIPL source is DISK; fixed-disk CSIPL is not implemented".to_owned();
+                } else if let Some(error) = mount_error {
+                    self.message = format!("Diskette mount failed: {error}");
                 } else {
                     match self.machine.load_csipl_bootstrap_from_diskette() {
                         Ok(state) => {
                             self.panel_running = false;
                             self.machine.cp_mut().ce_data_switches = self.data_switches;
                             // Start CP microcode after CSIPL bootstrap load.
-                            match self.machine.run_control_processor(2_000_000) {
+                            match self.machine.run_control_processor(20_000_000) {
                                 Ok(steps) => {
                                     self.message = format!("LOAD completed: {state:?}; CP ran {steps} steps");
                                 }
@@ -2078,7 +2098,21 @@ fn blend_channel(background: u8, foreground: u8, coverage: u16) -> u8 {
 }
 
 fn main() -> eframe::Result {
+    // Optional first argument: path to a diskette .IMD image. When given,
+    // the IPL DISKETTE field starts filled in so only LOAD needs pressing:
+    //   cargo run --bin system34-terminal -- DIAGB1.IMD
+    let diskette_path = std::env::args()
+        .nth(1)
+        .filter(|arg| !arg.starts_with('-'))
+        .unwrap_or_default();
+    eprintln!(
+        "System/34 terminal starting (diskette: {})...",
+        if diskette_path.is_empty() { "<none>" } else { &diskette_path }
+    );
     let options = eframe::NativeOptions {
+        // Classic event loop: run_on_demand (the default) can leave the
+        // window unmapped forever on some Wayland/VM setups.
+        run_and_return: false,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1400.0, 950.0])
             .with_min_inner_size([960.0, 700.0]),
@@ -2087,7 +2121,10 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "IBM System/34 — 5251 Operator Console",
         options,
-        Box::new(|context| Ok(Box::new(TerminalGui::new(context)))),
+        Box::new(move |context| {
+            eprintln!("creating window...");
+            Ok(Box::new(TerminalGui::new(context, diskette_path.clone())))
+        }),
     )
 }
 
@@ -2177,6 +2214,17 @@ mod tests {
         gui.address_switches = 0x0234;
         gui.ce_start();
         assert_eq!(gui.machine.cp().microaddress(), 0x0234);
+    }
+
+    #[test]
+    fn ce_start_in_processor_run_starts_incremental_execution() {
+        let (_, mut gui) = test_gui(System34::new(Memory::new(48)));
+        gui.machine.cp_mut().control_storage[0] = 0x0000;
+
+        gui.ce_start();
+
+        assert!(gui.panel_running);
+        assert!(gui.message.contains("processor run started"));
     }
 
     #[test]
