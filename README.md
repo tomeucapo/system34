@@ -8,8 +8,13 @@ documentation available from [Bitsavers](https://bitsavers.org/pdf/ibm/system34/
 The project implements decoding and functional execution for the 25 base
 Main Storage Processor (MSP) machine instructions, with single-step execution,
 registers, indexed/direct addressing, status conditions, and bounded main
-storage. `SVC` raises a modeled Control Processor interrupt request and suspends
-the MSP; `XFER` reports the program check specified by IBM's reference.
+storage. `SVC` raises a modeled Control Processor interrupt request (reporting
+the R/Q selection) and suspends the MSP, except for machine-level services
+09 and 0C. `XFER` models the extended-control-
+storage supervisor entry selected by its R-byte, treats R-bytes 08/09 as no-ops,
+and raises a program check for invalid selectors. Zoned decimal arithmetic
+follows the documented ARR recomplement rules and accepts non-decimal digit
+nibbles, as the hardware does not validate them.
 
 Diskette images in ImageDisk (`.IMD`) format can be mounted and read by physical
 CHS or System/34 sequential sector address. The parser preserves deleted-record,
@@ -46,6 +51,13 @@ Launch the native graphical 5251 window with:
 cargo run --bin system34-terminal
 ```
 
+Pass a diskette image path as the first argument to skip typing it in the
+IPL DISKETTE field — pressing LOAD then mounts it and loads CSIPL:
+
+```sh
+cargo run --bin system34-terminal -- DIAGB1.IMD
+```
+
 The window draws the 24x80 CRT using the `3270font` typeface, rasterized for the
 screen, with a scanline effect. That font is derived from the x3270 bitmap
 font, itself transcribed from an IBM 3270-series terminal. Its upstream BSD
@@ -79,14 +91,57 @@ Enter `/quit` to leave the demo. It exercises the 5251 screen, ANSI renderer,
 and keyboard-input decoder without requiring an IPL image.
 
 The CSIPL bytes can be loaded into control storage; the CP now executes a
-supported subset of microinstructions, and the channel supports cycle-steal I/O.
+supported subset of microinstructions, including I/O storage transfers
+(`WTCL`/`WTCH`/`RDCL`/`RDCH`/`WTM`/`RDM`) between main/control storage and
+the I/O attachment, and the channel supports cycle-steal I/O.
 Full CP-driven CSIPL/MSIPL is not yet implemented. Fixed-disk program loading
 requires explicit CHS, length, load address, and entry point values; it does not
 parse SSP directories or module headers. The virtual Twinax console requests CP
 interrupts for keyboard input, but Twinax/diskette timing is not cycle-accurate.
-Address translation/protection and optional scientific microinstructions are
-also not implemented. Unsupported instructions and invalid data accesses return
-structured errors.
+Task address translation/protection is implemented in the MSP: the program
+mode register translation bits map instruction fetches and operand accesses
+through 32 task ATRs (identity by default; page `0xFF` is protected and
+raises a program check), loaded directly, via SVC 0C from the machine's
+task ATR template, or through the RMPR/WMPR register window (task ATRs at
+`0x80–0xBF`, I/O ATRs at `0xC0–0xFF`, BMR at `0x3C`). The I/O ATRs and CP-side translation are not modeled, and
+fields crossing a 2K page boundary under translation are not segmented.
+Most `SVC` handler services still raise the modeled level-5 CP interrupt
+(their inline parameter bytes are framed and skipped). Serviced at machine
+level are SVC 00/01 (general wait/post over a 16-bit condition mask), SVC
+02/03 (specific event wait/post on the event control mask in XR1), SVC 09
+(sense Address/Data switches), SVC 0C (load task ATRs), SVC 0D (set program
+mode register), SVC 23 (test and set, with general-wait on contention),
+SVC 2A (move data within the calling task), and SVC 2E (time of day). The
+remaining services operate on SSP structures (task control blocks, system
+queues, transient areas, action control elements) whose layouts are defined
+by the SSP logic manual rather than the functions reference, and this model
+executes a single task stream, so they stay CP-interrupt requests. The
+scientific interpreter itself — the floating-point conversions selected by
+`XFER` 0C-0E and next-instruction execution (05/07) — lives in control
+storage microcode that is not part of the base CSIPL image, so those
+requests remain `Transfer` outcomes for the CP supervisor; only the
+double/real mode switches (0A/0B) are tracked. CP-driven CSIPL boot of the
+diagnostic diskettes is close but not complete: DIAGB1's loader microcode
+loads its CSIPL bootstrap, finds cylinder 1 and copies its sectors, and
+the diagnostic phases then cycle repeatedly on the main level. Its
+seek-complete poll now passes (IOCS control-sense implemented; the
+diskette interface-2 byte reports ready with bit 0x20 clear), cylinders
+2-4 load, and control reaches a loader subroutine at control-storage
+0800 (an EBCDIC screen image, including "PRESS ENTER TO CONTINUE",
+sits in CS right after it). Its entry transfer requests diskette
+interrupt 4 (load modifier 3, tested by JIO11), which breaks the
+phase sub-loop and lets the loader continue through cylinder 10,
+but the level-4 entry falls into first-stage CP test chunks that
+clobber the loader stage counter, so the control-storage load
+destination wraps onto the loader itself (stall at 3000) before
+the destination selection can switch to main storage for the MSP
+program. The MSP has not started and nothing has been written to
+the 5251 display yet (localized in the ignored
+`diag_b1_boot_probe` test, which accepts `DIAG_FORCE_R3H0=1` to
+emulate the loader setup clearing R3H at dispatch entry). Full SSP/MSIPL boot additionally
+has no test image in the tree: the SSP diskette's CSIPL record is marked
+unavailable in its IMD capture. Unsupported instructions and invalid data
+accesses return structured errors.
 
 Implementation references:
 
@@ -101,3 +156,45 @@ Run the current tests with:
 ```sh
 cargo test
 ```
+
+## Emulator verification notes
+
+The distinction between implemented behavior and independently verified
+hardware behavior is tracked in [`docs/EMULATOR_COVERAGE.md`](docs/EMULATOR_COVERAGE.md).
+In particular, DIAGB1 does not yet reach MSP execution or the 5251 menu, and
+some diskette seek/status behavior remains empirical.
+The same document contains the phased coverage-closure plan for the CP
+microinstruction set and diskette I/O contract.
+
+To collect a bounded CP trace for the diskette and wrap-test paths:
+
+```sh
+DIAG_STEPS=1500000 DIAG_TRACE_LIMIT=100 \
+  DIAG_TRACE_RANGES=0800-0894,3F5D-3F60 \
+  SYSTEM34_TRACE_IO=1 cargo test diag_b1_boot_probe -- --ignored --nocapture
+```
+
+`DIAG_FORCE_R3H0=1` remains available only as an investigative intervention,
+not a faithful boot option.
+Set `DIAG_STRICT_BOOT=1` to make the probe fail unless the MSP starts; the
+default is report-only because the boot is currently incomplete. `DIAG_TRACE_RANGES`
+is a comma-separated list of inclusive hexadecimal `START-END` ranges.
+The trace reports each CP word and the active level's registers, PCR,
+interrupt-pending state, and simulated disk position; seek I/O lines also show
+the command byte and before/after cylinder. These traces localize divergence,
+but are not an independent hardware oracle.
+
+The IBM System/34 theory diagrams for the diskette attachment are available
+from the [Bitsavers Volume 2 index](https://bitsavers.trailing-edge.com/pdf/ibm/system34/fe/SY-31-0458-6_IBM_System_34_Theory_Diagrams_Manual_Volume_2_198201/).
+Section 14, pp. 14-17 and 14-47, documents normal seek as one cylinder per
+command and recalibrate as at least 77 seeks toward cylinder 00; the CP
+microcode updates its current-cylinder count and compares it with the target.
+Section 14, p. 14-34, lists JIO modifier E as “Jump unconditional.” The
+diskette IOCS table on p. 14-33 identifies sense modifier A as the Device
+Interface byte, including the active-low “Not find bit” at bit 5. This
+documents those signal meanings, but the model's timing and complete status
+byte are still incomplete.
+
+The same theory-diagram section's I/O Load table specifies modifier 3 as
+resetting the interrupt-level-4 request latch. Thus CP word `430D` (RDM with
+modifier 3 to diskette DA `D0`) resets that latch; it does not request INT4.

@@ -13,6 +13,14 @@ const TEST_FALSE: u16 = 0x10;
 const BINARY_OVERFLOW: u16 = 0x20;
 const CONDITION_CODE_MASK: u16 = CC_EQUAL | CC_LOW | CC_HIGH;
 
+/// Program mode register bits (manual 1-9): bit 4 translates the
+/// instruction address register, bit 5 operand 2 addresses, bit 6 operand 1
+/// addresses and bit 7 selects nonprivileged mode.
+const PMR_IAR_TRANSLATED: u8 = 0x08;
+const PMR_OPERAND2_TRANSLATED: u8 = 0x04;
+const PMR_OPERAND1_TRANSLATED: u8 = 0x02;
+const PMR_NONPRIVILEGED: u8 = 0x01;
+
 /// Main Storage Processor architectural and working registers.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MspRegisters {
@@ -31,13 +39,23 @@ pub struct MspRegisters {
     pub arr: u32,
     pub program_mode: u8,
     pub lsr: u8,
+    /// Backup mode register (BMR, MSAR 0x3C in the RMPR/WMPR window).
+    pub bmr: u8,
 }
 
 /// Result of advancing the MSP once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepOutcome {
     Executed { address: u32, opcode: u8 },
-    SupervisorCall { address: u32, interrupt_level: u8 },
+    SupervisorCall {
+        address: u32,
+        interrupt_level: u8,
+        function: u8,
+        q: u8,
+    },
+    /// XFER transferred control to the extended control storage supervisor.
+    /// The R-byte selects the requested service (manual 3-29).
+    Transfer { address: u32, function: u8 },
     WaitingForControlProcessor,
 }
 
@@ -52,6 +70,9 @@ pub enum MspError {
     InvalidField { address: u32, length: usize },
     InvalidDecimalDigit { address: u32, value: u8 },
     PrivilegeViolation { address: u32, opcode: u8 },
+    /// A privileged instruction was used while the program mode register
+    /// selected nonprivileged execution (e.g. LPMR, manual 3-38).
+    StorageExceptionCheck { address: u32, opcode: u8 },
     ProgramCheck { address: u32, opcode: u8 },
 }
 
@@ -87,6 +108,10 @@ impl fmt::Display for MspError {
             Self::PrivilegeViolation { address, opcode } => write!(
                 f,
                 "privileged MSP opcode {opcode:#04x} used in nonprivileged mode at {address:#07x}"
+            ),
+            Self::StorageExceptionCheck { address, opcode } => write!(
+                f,
+                "MSP storage exception check for opcode {opcode:#04x} at address {address:#07x}"
             ),
             Self::ProgramCheck { address, opcode } => write!(
                 f,
@@ -126,10 +151,41 @@ impl From<DecodeError> for MspError {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Msp {
     pub registers: MspRegisters,
     waiting_for_control_processor: bool,
+    /// Task address translation registers (manual 1-9): byte per 2K page.
+    /// 0xFF protects the page. Until loaded (e.g. by SVC 0C) they hold the
+    /// identity mapping so that merely setting a PMR translation bit does
+    /// not change addressing.
+    pub task_atrs: [u8; 32],
+    /// I/O address translation registers (the other 32 ATRs, manual 1-9),
+    /// accessible through the RMPR/WMPR window at 0xC0-0xFF; identity
+    /// mapped until loaded, and not applied to CP/channel accesses yet.
+    pub io_atrs: [u8; 32],
+    /// Scientific interpreter mode selected by XFER 0A (double) / 0B (real).
+    pub scientific_double: bool,
+}
+
+impl Default for Msp {
+    fn default() -> Self {
+        let mut task_atrs = [0xff; 32];
+        for (index, atr) in task_atrs.iter_mut().enumerate() {
+            *atr = index as u8;
+        }
+        let mut io_atrs = [0xff; 32];
+        for (index, atr) in io_atrs.iter_mut().enumerate() {
+            *atr = index as u8;
+        }
+        Self {
+            registers: MspRegisters::default(),
+            waiting_for_control_processor: false,
+            task_atrs,
+            io_atrs,
+            scientific_double: false,
+        }
+    }
 }
 
 impl Msp {
@@ -145,6 +201,37 @@ impl Msp {
         self.waiting_for_control_processor = false;
     }
 
+    /// Reset used by MPLF BEA8: registers cleared and the MSP stays stopped
+    /// until BEAB (or `resume_from_control_processor`) starts it.
+    pub fn reset_and_stop(&mut self, entry_point: u32) {
+        self.reset(entry_point);
+        self.waiting_for_control_processor = true;
+    }
+
+    /// Loads the 32 task ATRs (SVC 0C semantics, manual 3-52).
+    pub fn load_task_atrs(&mut self, atrs: &[u8; 32]) {
+        self.task_atrs = *atrs;
+    }
+
+    /// Translates a virtual program address through the task ATRs: the top
+    /// 5 bits select a 2K page whose ATR byte (0x00-0x1F) becomes the
+    /// physical page. Returns None for a protected page (ATR = 0xFF).
+    fn translate_address(&self, address: u32) -> Option<u32> {
+        let page = ((address >> 11) & 0x1f) as usize;
+        let atr = self.task_atrs[page];
+        if atr == 0xff {
+            None
+        } else {
+            Some(((atr & 0x1f) as u32) << 11 | (address & 0x7ff))
+        }
+    }
+
+    /// Task-ATR translation of a virtual program address (used by the
+    /// machine-level supervisor services, e.g. event control masks).
+    pub fn translate_task_address(&self, address: u32) -> Option<u32> {
+        self.translate_address(address)
+    }
+
     pub fn resume_from_control_processor(&mut self) {
         self.waiting_for_control_processor = false;
     }
@@ -155,7 +242,65 @@ impl Msp {
             return Ok(StepOutcome::WaitingForControlProcessor);
         }
 
-        let instruction = isa::decode(memory, &self.registers, self.registers.iar)?;
+        let program_mode = self.registers.program_mode;
+        let virtual_iar = self.registers.iar;
+        let mut instruction = if program_mode & PMR_IAR_TRANSLATED != 0 {
+            // Fetch up to a full instruction through translation into a
+            // scratch image, then decode it there; operand addresses in the
+            // instruction bytes are virtual values and stay as encoded.
+            let mut scratch = Memory::new(1);
+            for offset in 0..6u32 {
+                let virtual_address = virtual_iar.wrapping_add(offset);
+                let physical = self.translate_address(virtual_address).ok_or(
+                    MspError::ProgramCheck {
+                        address: virtual_address,
+                        opcode: 0,
+                    },
+                )?;
+                let byte = memory.read(physical as usize)?;
+                scratch.write(offset as usize, byte)?;
+            }
+            let mut decoded = isa::decode(&scratch, &self.registers, 0)?;
+            let length = decoded.next_address;
+            decoded.address = virtual_iar;
+            decoded.next_address = virtual_iar.wrapping_add(length);
+            decoded
+        } else {
+            isa::decode(memory, &self.registers, virtual_iar)?
+        };
+
+        // Operand addresses used for storage access are translated here,
+        // inside address generation. Address-generation instructions
+        // (LA/BC) keep the virtual value in the register instead.
+        let address_generation = matches!(
+            instruction.operation,
+            Operation::LoadAddress | Operation::BranchOnCondition
+        );
+        if !address_generation {
+            if program_mode & PMR_OPERAND1_TRANSLATED != 0 {
+                if let Some(virtual_address) = instruction.operand1 {
+                    instruction.operand1 = Some(
+                        self.translate_address(virtual_address)
+                            .ok_or(MspError::ProgramCheck {
+                                address: virtual_address,
+                                opcode: instruction.opcode,
+                            })?,
+                    );
+                }
+            }
+            if program_mode & PMR_OPERAND2_TRANSLATED != 0 {
+                if let Some(virtual_address) = instruction.operand2 {
+                    instruction.operand2 = Some(
+                        self.translate_address(virtual_address)
+                            .ok_or(MspError::ProgramCheck {
+                                address: virtual_address,
+                                opcode: instruction.opcode,
+                            })?,
+                    );
+                }
+            }
+        }
+
         self.registers.opreg = instruction.opcode;
         self.registers.q = instruction.q;
         self.registers.q_backup = instruction.q;
@@ -260,20 +405,113 @@ impl Msp {
                 }
             }
             Operation::SupervisorCall => {
+                // The R-byte selects the supervisor call handler and the
+                // Q-byte further defines the request (manual 3-38). Each
+                // handler has a fixed inline parameter count; the next
+                // instruction starts after the last inline byte, which may
+                // make the SVC 3 to 6 bytes long.
+                let function = instruction.parameter.unwrap_or_default();
+                if matches!(
+                    function,
+                    0x00 | 0x01 | 0x02 | 0x03 | 0x0c | 0x0d | 0x23 | 0x2a | 0x2e
+                ) && self.registers.program_mode & PMR_NONPRIVILEGED != 0
+                {
+                    // These supervisor calls are privileged (manual 3-40 to
+                    // 3-43, 3-52, 3-83): in nonprivileged mode execution is
+                    // inhibited with a storage exception check.
+                    return Err(MspError::StorageExceptionCheck { address, opcode });
+                }
+                self.registers.iar = self
+                    .registers
+                    .iar
+                    .wrapping_add(svc_inline_parameter_bytes(function));
+                if function == 0x0d {
+                    // SVC 0D (set program mode register, manual 3-53) is
+                    // serviced here: inline byte 1 turns PMR bits on, byte 2
+                    // turns them off. Changing IAR translation branches the
+                    // IAR to the same storage address in the new mode.
+                    let old_pmr = self.registers.program_mode;
+                    let fetch = |virtual_address: u32| {
+                        let physical = if old_pmr & PMR_IAR_TRANSLATED != 0 {
+                            self.translate_address(virtual_address)
+                                .unwrap_or(virtual_address)
+                        } else {
+                            virtual_address
+                        };
+                        memory.read(physical as usize).unwrap_or(0)
+                    };
+                    let turn_on = fetch(address.wrapping_add(3)) & 0x8f;
+                    let turn_off = fetch(address.wrapping_add(4)) & 0x8f;
+                    let new_pmr = (old_pmr | turn_on) & !turn_off;
+                    self.registers.program_mode = new_pmr;
+                    if old_pmr & PMR_IAR_TRANSLATED != new_pmr & PMR_IAR_TRANSLATED {
+                        let sequential = self.registers.iar;
+                        self.registers.iar = if new_pmr & PMR_IAR_TRANSLATED != 0 {
+                            // Find the virtual address now mapping to the
+                            // physical sequential address.
+                            let physical = self.translate_address(sequential);
+                            physical
+                                .and_then(|target| {
+                                    (0..32u32)
+                                        .map(|page| (page << 11) | (sequential & 0x7ff))
+                                        .find(|candidate| {
+                                            self.translate_address(*candidate) == Some(target)
+                                        })
+                                })
+                                .unwrap_or(sequential)
+                        } else {
+                            self.translate_address(sequential).unwrap_or(sequential)
+                        };
+                    }
+                    return Ok(StepOutcome::Executed { address, opcode });
+                }
                 self.waiting_for_control_processor = true;
                 return Ok(StepOutcome::SupervisorCall {
                     address,
                     interrupt_level: 5,
+                    function,
+                    q,
                 });
             }
             Operation::Transfer => {
-                return Err(MspError::ProgramCheck { address, opcode });
+                // XFER enters the extended control storage supervisor. The
+                // R-byte selects the service (manual 3-29); 08/09 are the
+                // documented no-ops and 06/0F (plus undefined values) are
+                // invalid and cause a program check.
+                let function = instruction.parameter.unwrap_or_default();
+                match function {
+                    0x08 | 0x09 => {}
+                    0x0a => {
+                        // Switch scientific interpreter to double mode.
+                        self.scientific_double = true;
+                        self.waiting_for_control_processor = true;
+                        return Ok(StepOutcome::Transfer { address, function });
+                    }
+                    0x0b => {
+                        // Switch scientific interpreter to real mode.
+                        self.scientific_double = false;
+                        self.waiting_for_control_processor = true;
+                        return Ok(StepOutcome::Transfer { address, function });
+                    }
+                    0x01..=0x05 | 0x07 | 0x0c..=0x0e => {
+                        self.waiting_for_control_processor = true;
+                        return Ok(StepOutcome::Transfer { address, function });
+                    }
+                    _ => return Err(MspError::ProgramCheck { address, opcode }),
+                }
             }
             Operation::LoadProgramModeRegister => {
-                if self.registers.program_mode & 0x80 != 0 {
-                    return Err(MspError::PrivilegeViolation { address, opcode });
+                if self.registers.program_mode & PMR_NONPRIVILEGED != 0 {
+                    // Manual 3-38: bit 7 (nonprivileged) on inhibits execution
+                    // and a main storage processor storage exception check
+                    // occurs.
+                    return Err(MspError::StorageExceptionCheck { address, opcode });
                 }
-                self.registers.program_mode = instruction.parameter.unwrap_or_default() & 0xf1;
+                // Bits 0 and 4-7 are replaced from the R-byte (mask 0x8F);
+                // bits 1-3 are ignored and keep their current values.
+                let parameter = instruction.parameter.unwrap_or_default();
+                self.registers.program_mode =
+                    (self.registers.program_mode & 0x70) | (parameter & 0x8f);
             }
         }
 
@@ -312,7 +550,13 @@ impl Msp {
         }
 
         self.set_signed_condition(zero, negative && !zero);
-        self.registers.arr = target;
+        // Manual 3-2: ARR holds operand 1's rightmost address unless the
+        // value was recomplemented (negative), in which case it is one less.
+        self.registers.arr = if negative && !zero {
+            target.wrapping_sub(1)
+        } else {
+            target
+        };
         Ok(())
     }
 
@@ -330,7 +574,7 @@ impl Msp {
         let right_bytes = read_field(memory, source, length2)?;
         let (left_digits, left_negative) = decode_zoned(&left_bytes, target)?;
         let (right_digits, right_negative) = decode_zoned(&right_bytes, source)?;
-        let (digits, negative, overflow) = signed_decimal_add(
+        let (digits, negative, overflow, recomplemented) = signed_decimal_add(
             left_digits,
             left_negative,
             right_digits,
@@ -353,7 +597,18 @@ impl Msp {
         if overflow {
             self.registers.psr |= DECIMAL_OVERFLOW;
         }
-        self.registers.arr = target;
+        // Manual 3-5/3-6: ARR receives the rightmost address of operand 1
+        // when no recomplement occurred; after recomplement it receives
+        // rightmost - 1 for a zero result or (leftmost - 1) otherwise.
+        self.registers.arr = if recomplemented {
+            if result_zero {
+                target.wrapping_sub(1)
+            } else {
+                target.wrapping_sub(length1 as u32)
+            }
+        } else {
+            target
+        };
         Ok(())
     }
 
@@ -696,22 +951,27 @@ fn write_field(memory: &mut Memory, rightmost: u32, bytes: &[u8]) -> Result<(), 
     Ok(())
 }
 
+/// Number of inline parameter bytes that follow the 3-byte SVC command for
+/// the given R-byte. Values come from the instruction index in SA21-9243
+/// (manual 3-39 onward); unknown selectors are treated as having none.
+fn svc_inline_parameter_bytes(function: u8) -> u32 {
+    match function {
+        0x00 | 0x01 | 0x03 | 0x0d | 0x0f | 0x10 | 0x19 | 0x1b | 0x20 | 0x22 | 0x2a | 0x2b => 2,
+        0x06 | 0x07 | 0x0e | 0x12 | 0x2d | 0x50 => 3,
+        0x04 | 0x08 | 0x0a | 0x0b | 0x17 | 0x1d | 0x1e | 0x21 | 0x23 | 0x24 | 0x40..=0x44
+        | 0x4c => 1,
+        _ => 0,
+    }
+}
+
 fn is_negative_zoned(byte: u8) -> bool {
     matches!(byte >> 4, 0x0b | 0x0d)
 }
 
-fn decode_zoned(bytes: &[u8], rightmost: u32) -> Result<(Vec<u8>, bool), MspError> {
-    let mut digits = Vec::with_capacity(bytes.len());
-    for (index, byte) in bytes.iter().rev().copied().enumerate() {
-        let digit = byte & 0x0f;
-        if digit > 9 {
-            return Err(MspError::InvalidDecimalDigit {
-                address: rightmost - index as u32,
-                value: byte,
-            });
-        }
-        digits.push(digit);
-    }
+fn decode_zoned(bytes: &[u8], _rightmost: u32) -> Result<(Vec<u8>, bool), MspError> {
+    // The hardware does not validate decimal digits (manual 3-4/3-5); each
+    // low nibble is used as-is, so values above 9 must not cause a check.
+    let digits = bytes.iter().rev().map(|byte| byte & 0x0f).collect();
     let negative = bytes
         .last()
         .copied()
@@ -779,14 +1039,18 @@ fn signed_decimal_add(
     right: Vec<u8>,
     right_negative: bool,
     result_length: usize,
-) -> (Vec<u8>, bool, bool) {
-    let (mut result, negative) = if left_negative == right_negative {
-        (add_magnitude(&left, &right), left_negative)
+) -> (Vec<u8>, bool, bool, bool) {
+    let (mut result, negative, recomplemented) = if left_negative == right_negative {
+        (add_magnitude(&left, &right), left_negative, false)
     } else {
         match compare_magnitude(&left, &right) {
-            std::cmp::Ordering::Greater => (subtract_magnitude(&left, &right), left_negative),
-            std::cmp::Ordering::Less => (subtract_magnitude(&right, &left), right_negative),
-            std::cmp::Ordering::Equal => (vec![0], false),
+            std::cmp::Ordering::Greater => {
+                (subtract_magnitude(&left, &right), left_negative, false)
+            }
+            std::cmp::Ordering::Less => {
+                (subtract_magnitude(&right, &left), right_negative, true)
+            }
+            std::cmp::Ordering::Equal => (vec![0], false, true),
         }
     };
     trim_decimal(&mut result);
@@ -795,12 +1059,15 @@ fn signed_decimal_add(
     result.resize(result_length, 0);
     result.truncate(result_length);
     let is_zero = result.iter().all(|digit| *digit == 0);
-    (result, negative && !is_zero, overflow)
+    (result, negative && !is_zero, overflow, recomplemented)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Msp, MspError, StepOutcome, BINARY_OVERFLOW, CC_EQUAL, CC_HIGH, CC_LOW};
+    use super::{
+        Msp, MspError, StepOutcome, BINARY_OVERFLOW, CC_EQUAL, CC_HIGH, CC_LOW,
+        PMR_IAR_TRANSLATED, PMR_OPERAND1_TRANSLATED, PMR_OPERAND2_TRANSLATED,
+    };
     use crate::system34::memory::Memory;
 
     fn run_one(program: &[u8], memory_size_kib: usize) -> (Msp, Memory, StepOutcome) {
@@ -844,6 +1111,7 @@ mod tests {
         assert_eq!(memory.read(0x00ff), Ok(0xf0));
         assert_eq!(memory.read(0x0100), Ok(0xd5));
         assert_eq!(msp.registers.psr & CC_LOW, CC_LOW);
+        assert_eq!(msp.registers.arr, 0x00ff);
     }
 
     #[test]
@@ -1000,6 +1268,26 @@ mod tests {
     }
 
     #[test]
+    fn edit_leaves_arr_and_psr_untouched_when_no_setting_condition_applies() {
+        let mut memory = Memory::new(1);
+        memory
+            .load(0, &[0x0a, 0x01, 0x01, 0x02, 0x01, 0x12])
+            .unwrap();
+        memory.write(0x0101, 0x20).unwrap();
+        memory.write(0x0102, 0x40).unwrap(); // rightmost byte is not blank
+        memory.write(0x0112, 0xf0).unwrap(); // operand 2 is zero
+        let mut msp = Msp::default();
+        msp.registers.arr = 0x7777;
+        msp.registers.psr = CC_HIGH;
+
+        msp.step(&mut memory).unwrap();
+
+        assert_eq!(memory.read(0x0101), Ok(0xf0));
+        assert_eq!(msp.registers.arr, 0x7777); // ED does not load the ARR
+        assert_eq!(msp.registers.psr & (CC_EQUAL | CC_LOW | CC_HIGH), CC_HIGH);
+    }
+
+    #[test]
     fn branch_on_condition_branches_and_saves_sequential_address() {
         let (mut msp, _, _) = run_one(&[0xc0, 0x81, 0x00, 0x20], 1);
         msp.registers.psr = CC_EQUAL;
@@ -1030,12 +1318,14 @@ mod tests {
     #[test]
     fn load_program_mode_register_updates_defined_bits() {
         let mut memory = Memory::new(1);
-        memory.load(0, &[0xf6, 0x00, 0x51]).unwrap();
+        memory.load(0, &[0xf6, 0x00, 0xff]).unwrap();
         let mut msp = Msp::default();
+        msp.registers.program_mode = 0x40; // bit 1 is ignored by LPMR
 
         msp.step(&mut memory).unwrap();
 
-        assert_eq!(msp.registers.program_mode, 0x51);
+        // Bits 0 and 4-7 come from the R-byte (0x8F); bit 1 is preserved.
+        assert_eq!(msp.registers.program_mode, 0xcf);
     }
 
     #[test]
@@ -1053,6 +1343,7 @@ mod tests {
         assert_eq!(memory.read(0x0100), Ok(0xf5));
         assert_eq!(memory.read(0x0101), Ok(0xf3));
         assert_eq!(msp.registers.psr & (CC_EQUAL | CC_HIGH), CC_HIGH);
+        assert_eq!(msp.registers.arr, 0x0100);
     }
 
     #[test]
@@ -1069,6 +1360,43 @@ mod tests {
 
         assert_eq!(memory.read(0x0100), Ok(0xd6));
         assert_eq!(msp.registers.psr & CC_LOW, CC_LOW);
+        assert_eq!(msp.registers.arr, 0x00ff);
+    }
+
+    #[test]
+    fn recomplemented_multi_byte_subtract_sets_arr_to_leftmost_minus_one() {
+        let mut memory = Memory::new(1);
+        // length1 = length2 = 2: 10 - 20 = -10.
+        memory
+            .load(0, &[0x07, 0x01, 0x01, 0x01, 0x01, 0x11])
+            .unwrap();
+        memory.write(0x0100, 0xf1).unwrap();
+        memory.write(0x0101, 0xf0).unwrap();
+        memory.write(0x0110, 0xf2).unwrap();
+        memory.write(0x0111, 0xf0).unwrap();
+        let mut msp = Msp::default();
+
+        msp.step(&mut memory).unwrap();
+
+        assert_eq!(memory.read(0x0100), Ok(0xf1));
+        assert_eq!(memory.read(0x0101), Ok(0xd0));
+        assert_eq!(msp.registers.arr, 0x00ff);
+    }
+
+    #[test]
+    fn zoned_addition_accepts_non_decimal_digits() {
+        let mut memory = Memory::new(1);
+        memory
+            .load(0, &[0x06, 0x00, 0x01, 0x00, 0x01, 0x01])
+            .unwrap();
+        memory.write(0x0100, 0xfa).unwrap(); // low nibble 0xa is not decimal
+        memory.write(0x0101, 0xf0).unwrap();
+        let mut msp = Msp::default();
+
+        msp.step(&mut memory).expect("invalid digits must not program-check");
+
+        assert_eq!(memory.read(0x0100), Ok(0xf0));
+        assert_ne!(msp.registers.psr & super::DECIMAL_OVERFLOW, 0);
     }
 
     #[test]
@@ -1085,13 +1413,15 @@ mod tests {
 
     #[test]
     fn svc_stops_the_msp_until_control_processor_resumes_it() {
-        let (mut msp, mut memory, outcome) = run_one(&[0xf4, 0x00, 0x00], 1);
+        let (mut msp, mut memory, outcome) = run_one(&[0xf4, 0x07, 0x00], 1);
 
         assert_eq!(
             outcome,
             StepOutcome::SupervisorCall {
                 address: 0,
-                interrupt_level: 5
+                interrupt_level: 5,
+                function: 0,
+                q: 7,
             }
         );
         assert_eq!(
@@ -1102,9 +1432,50 @@ mod tests {
     }
 
     #[test]
+    fn svc_advances_over_its_inline_parameter_bytes() {
+        // General wait (R-byte 00) carries two inline parameter bytes, so the
+        // next instruction lives at address 5.
+        let (msp, _, _) = run_one(&[0xf4, 0x00, 0x00, 0x00, 0x80], 1);
+        assert_eq!(msp.registers.iar, 5);
+
+        // Event wait (R-byte 02) has none and is a 3-byte instruction.
+        let (msp, _, _) = run_one(&[0xf4, 0x00, 0x02], 1);
+        assert_eq!(msp.registers.iar, 3);
+
+        // Assign (R-byte 06) has three inline bytes (6-byte instruction).
+        let (msp, _, _) = run_one(&[0xf4, 0x00, 0x06, 0x00, 0x00, 0x00], 1);
+        assert_eq!(msp.registers.iar, 6);
+    }
+
+    #[test]
+    fn transfer_with_noop_rbyte_executes_next_instruction() {
+        let (msp, _, outcome) = run_one(&[0xf5, 0x00, 0x08], 1);
+
+        assert_eq!(outcome, StepOutcome::Executed { address: 0, opcode: 0xf5 });
+        assert_eq!(msp.registers.iar, 3);
+    }
+
+    #[test]
+    fn transfer_with_valid_rbyte_enters_extended_supervisor() {
+        let (mut msp, mut memory, outcome) = run_one(&[0xf5, 0x00, 0x01], 1);
+
+        assert_eq!(
+            outcome,
+            StepOutcome::Transfer {
+                address: 0,
+                function: 0x01,
+            }
+        );
+        assert_eq!(
+            msp.step(&mut memory),
+            Ok(StepOutcome::WaitingForControlProcessor)
+        );
+    }
+
+    #[test]
     fn transfer_instruction_causes_a_program_check() {
         let mut memory = Memory::new(1);
-        memory.load(0, &[0xf5, 0x00, 0x00]).unwrap();
+        memory.load(0, &[0xf5, 0x00, 0x06]).unwrap();
         let mut msp = Msp::default();
 
         assert_eq!(
@@ -1121,11 +1492,126 @@ mod tests {
         let mut memory = Memory::new(1);
         memory.load(0, &[0xf6, 0x00, 0x10]).unwrap();
         let mut msp = Msp::default();
-        msp.registers.program_mode = 0x80;
+        msp.registers.program_mode = 0x01; // bit 7: nonprivileged mode
 
         assert!(matches!(
             msp.step(&mut memory),
-            Err(MspError::PrivilegeViolation { .. })
+            Err(MspError::StorageExceptionCheck { .. })
         ));
+    }
+
+    #[test]
+    fn operand1_translation_maps_the_virtual_page_to_the_physical_page() {
+        let mut memory = Memory::new(4);
+        // MVI 0xAB -> virtual 0x0010 (operand 1).
+        memory.load(0, &[0x3c, 0xab, 0x00, 0x10]).unwrap();
+        let mut msp = Msp::default();
+        msp.registers.program_mode = PMR_OPERAND1_TRANSLATED;
+        msp.task_atrs[0] = 1; // virtual page 0 -> physical page at 0x0800
+
+        msp.step(&mut memory).unwrap();
+
+        assert_eq!(memory.read(0x0810), Ok(0xab));
+        assert_eq!(memory.read(0x0010), Ok(0x00));
+    }
+
+    #[test]
+    fn protected_page_access_causes_a_program_check() {
+        let mut memory = Memory::new(4);
+        memory.load(0, &[0x3c, 0xab, 0x00, 0x10]).unwrap();
+        let mut msp = Msp::default();
+        msp.registers.program_mode = PMR_OPERAND1_TRANSLATED;
+        msp.task_atrs[0] = 0xff;
+
+        assert!(matches!(
+            msp.step(&mut memory),
+            Err(MspError::ProgramCheck { .. })
+        ));
+    }
+
+    #[test]
+    fn iar_translation_fetches_the_instruction_from_the_physical_page() {
+        let mut memory = Memory::new(4);
+        // Instruction lives at physical 0x0800, addressed as virtual 0x0000.
+        memory.load(0x0800, &[0x3c, 0xcd, 0x00, 0x30]).unwrap();
+        let mut msp = Msp::default();
+        msp.registers.program_mode = PMR_IAR_TRANSLATED;
+        msp.task_atrs[0] = 1;
+
+        msp.step(&mut memory).unwrap();
+
+        assert_eq!(memory.read(0x0030), Ok(0xcd));
+        assert_eq!(msp.registers.iar, 4);
+    }
+
+    #[test]
+    fn branch_keeps_the_virtual_target_when_operand2_translation_is_on() {
+        let mut memory = Memory::new(4);
+        memory.load(0, &[0xc0, 0x81, 0x00, 0x20]).unwrap();
+        let mut msp = Msp::default();
+        msp.registers.program_mode = PMR_OPERAND2_TRANSLATED;
+        msp.task_atrs[0] = 1;
+        msp.registers.psr = CC_EQUAL;
+
+        msp.step(&mut memory).unwrap();
+
+        assert_eq!(msp.registers.iar, 0x20);
+    }
+
+    #[test]
+    fn svc0d_turns_translation_bits_on_and_off_in_the_pmr() {
+        let mut memory = Memory::new(1);
+        memory.load(0, &[0xf4, 0x00, 0x0d, 0x0e, 0x00]).unwrap();
+        let mut msp = Msp::default();
+
+        assert_eq!(
+            msp.step(&mut memory),
+            Ok(StepOutcome::Executed { address: 0, opcode: 0xf4 })
+        );
+        assert_eq!(msp.registers.program_mode, 0x0e);
+        assert_eq!(msp.registers.iar, 5);
+    }
+
+    #[test]
+    fn svc0d_turning_off_iar_translation_branches_to_the_physical_address() {
+        let mut memory = Memory::new(4);
+        // SVC 0D at virtual 0 (physical 0x0800): inline2 0x08 turns IAR
+        // translation off.
+        memory.load(0x0800, &[0xf4, 0x00, 0x0d, 0x00, 0x08]).unwrap();
+        let mut msp = Msp::default();
+        msp.registers.program_mode = PMR_IAR_TRANSLATED;
+        msp.task_atrs[0] = 1;
+
+        msp.step(&mut memory).unwrap();
+
+        assert_eq!(msp.registers.program_mode, 0);
+        assert_eq!(msp.registers.iar, 0x0805);
+    }
+
+    #[test]
+    fn privileged_svc_in_nonprivileged_mode_causes_a_storage_exception_check() {
+        let mut memory = Memory::new(1);
+        memory.load(0, &[0xf4, 0x00, 0x02]).unwrap();
+        let mut msp = Msp::default();
+        msp.registers.program_mode = 0x01;
+
+        assert!(matches!(
+            msp.step(&mut memory),
+            Err(MspError::StorageExceptionCheck { .. })
+        ));
+    }
+
+    #[test]
+    fn xfer_scientific_rbytes_switch_the_interpreter_mode() {
+        let (mut msp, _, outcome) = run_one(&[0xf5, 0x00, 0x0a], 1);
+        assert!(matches!(outcome, StepOutcome::Transfer { function: 0x0a, .. }));
+        assert!(msp.scientific_double);
+
+        msp.resume_from_control_processor();
+        msp.registers.iar = 0x40;
+        let mut memory = Memory::new(1);
+        memory.load(0x40, &[0xf5, 0x00, 0x0b]).unwrap();
+        msp.step(&mut memory).unwrap();
+        assert!(!msp.scientific_double);
     }
 }
